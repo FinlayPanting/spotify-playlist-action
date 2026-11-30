@@ -83,11 +83,17 @@ async function snapshot(lf, songs, history) {
       const h = history[s.uri] || (history[s.uri] = { n: s.song, a: s.artist, s: [] });
       let r;
       if (h.q) r = await getPlays(lf, s.artist, h.q);             // the title that worked last time
-      if (r == null) {
+      if (r == null || (r.plays < 1000 && cleanTitle(s.song) !== h.q)) {
+        const before = h.q;
         r = await getPlays(lf, s.artist, s.song);
         h.q = s.song;
         const clean = cleanTitle(s.song);
-        if (r === null && clean && clean !== s.song) { r = await getPlays(lf, s.artist, clean); h.q = clean; }
+        // a tiny or missing count usually means a mislabelled copy; try the plain title and keep the bigger one
+        if ((r === null || (r && r.plays < 1000)) && clean && clean !== s.song) {
+          const r2 = await getPlays(lf, s.artist, clean);
+          if (r2 && (!r || r2.plays > r.plays)) { r = r2; h.q = clean; }
+        }
+        if (before && before !== h.q) h.s = [];      // different Last.fm entry: start its history again
       }
       if (r === undefined) { failed++; continue; }
       if (r === null) { missing++; delete h.q; continue; }
