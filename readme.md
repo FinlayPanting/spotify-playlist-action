@@ -108,3 +108,7 @@ It builds a taste profile from Last.fm (similar artists, similar tracks, genre t
 Two engines: **lastfm** picks by score into the Aux playlist; **claude** sends the seeds and a scored shortlist to Claude, which chooses and orders the 100 (optionally guided by a "vibe" input) into a separate playlist. Reports of why each song was picked, and the Last.fm cache, are saved in the private data repo.
 
 Secrets needed: `LASTFM_API_KEY` (free, last.fm/api) and, for the Claude engine, `ANTHROPIC_API_KEY`.
+
+## Having a Moment (weekly)
+
+`moment.js` finds which of your Bangers songs are suddenly being played more around the world. It saves every song's total Last.fm play count (Thursdays via `moment.yml`, and Sundays inside the weekly run), then compares plays per week over the last ~7 days with the weeks before. Songs are ranked by a cushioned percentage rise, `ln((now + 50) / (before + 50))`, so tiny numbers don't dominate, and the top 50 (max 3 per artist) go into the Having a Moment playlist. Play-count history and the weekly report (`moment-report.md`) live in the private data repo.

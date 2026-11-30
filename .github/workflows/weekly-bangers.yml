@@ -13,6 +13,8 @@ permissions:
 jobs:
   weekly-refresh:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency: data-repo
     steps:
     - uses: actions/checkout@v4
 
@@ -46,15 +48,28 @@ jobs:
         STATSFM_USER: '1129577082'
         DATA_DIR: data
 
+    # Snapshot Last.fm play counts and rebuild "Having a Moment" from the biggest risers
+    - name: Rebuild Having a Moment playlist
+      continue-on-error: true
+      run: node moment.js
+      env:
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+        MOMENT_PLAYLIST_ID: 118cgklfUOy28XlDhtLmgg
+        DATA_DIR: data
+
     - name: Save ranking and duplicate report to private repo
       working-directory: data
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
         git add bangers-ranking.csv duplicates.md
+        for f in lastfm-plays.json moment-report.md; do [ -f "$f" ] && git add "$f"; done
         git diff --cached --quiet && exit 0
         git commit -m "Weekly ranking $(TZ=Europe/Vienna date +%F)"
-        git push
+        git pull --rebase -q && git push
 
     # Public reminder only: the details stay in the private repo.
     - name: Update duplicate-check issue

@@ -1,0 +1,63 @@
+name: Having a Moment
+
+# Saves Last.fm play counts for every Bangers song midweek, so the Sunday build
+# (in weekly-bangers.yml) has finer history. Can also be run by hand:
+# GitHub app → Actions → Having a Moment → Run workflow
+on:
+  schedule:
+    - cron: '41 17 * * 4'   # Thursdays 18:41 in Salzburg
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'snapshot = just save play counts; build = also rebuild the playlist'
+        type: choice
+        options: [snapshot, build]
+        default: snapshot
+
+permissions:
+  contents: read
+
+concurrency: data-repo
+
+jobs:
+  moment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Check out private data repo
+      uses: actions/checkout@v4
+      with:
+        repository: FinlayPanting/spotify-playlist-data
+        ssh-key: ${{ secrets.DATA_REPO_DEPLOY_KEY }}
+        path: data
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install dependencies
+      run: npm install spotify-web-api-node
+
+    - name: Snapshot Last.fm plays
+      run: node moment.js
+      env:
+        MODE: ${{ inputs.mode || 'snapshot' }}
+        SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+        SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+        MOMENT_PLAYLIST_ID: 118cgklfUOy28XlDhtLmgg
+        DATA_DIR: data
+
+    - name: Save play counts to private repo
+      working-directory: data
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+        git add lastfm-plays.json
+        [ -f moment-report.md ] && git add moment-report.md
+        git diff --cached --quiet && exit 0
+        git commit -m "Last.fm snapshot $(TZ=Europe/Vienna date +%F)"
+        git pull --rebase -q && git push
