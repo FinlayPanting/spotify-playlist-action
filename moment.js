@@ -12,6 +12,8 @@
 // doesn't beat a real revival:
 //   score = ln( (plays per week now + CUSHION) / (plays per week before + CUSHION) )
 //
+// MODE=standin fills the playlist from Last.fm's current top-track charts (a one-off
+// stand-in until there's enough snapshot history).
 // MODE=snapshot only saves the play counts (used midweek and to start the history).
 // MODE=build (default) saves a snapshot and rebuilds the playlist if there's enough history.
 
@@ -139,6 +141,52 @@ function momentum(snaps) {
 
 function fmtPct(c) { return c === null ? 'new' : `${c >= 0 ? '+' : ''}${Math.round(c * 100)}%`; }
 
+
+// ---- Stand-in: your songs that are in Last.fm's charts right now ----
+const CHARTS = [
+  { label: 'Global', weight: 1.0, method: 'chart.getTopTracks', params: {} },
+  { label: 'UK', weight: 0.9, method: 'geo.getTopTracks', params: { country: 'United Kingdom' } },
+  { label: 'US', weight: 0.9, method: 'geo.getTopTracks', params: { country: 'United States' } },
+  { label: 'Austria', weight: 0.8, method: 'geo.getTopTracks', params: { country: 'Austria' } }
+];
+const norm = s => String(s).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const chartKey = (title, artist) => norm(cleanTitle(title)) + ' | ' + norm(artist);
+
+async function standin(lf, songs) {
+  const best = new Map();                       // key → { score, where }
+  for (const c of CHARTS) {
+    let rank = 0;
+    for (let page = 1; page <= 5; page++) {
+      const d = await lf.call(c.method, { ...c.params, limit: '200', page: String(page) });
+      const list = (d && ((d.tracks && d.tracks.track) || (d.toptracks && d.toptracks.track))) || [];
+      if (!list.length) break;
+      for (const t of list) {
+        rank++;
+        const k = chartKey(t.name, t.artist && (t.artist.name || t.artist['#text']));
+        const score = c.weight * (1 - (rank - 1) / 1000);
+        const cur = best.get(k);
+        if (!cur || score > cur.score) best.set(k, { score, where: `${c.label} #${rank}` });
+      }
+    }
+    console.log(`${c.label} chart: ${rank} tracks`);
+  }
+  const hits = [];
+  for (const s of songs) {
+    const b = best.get(chartKey(s.song, s.artist));
+    if (b) hits.push({ ...s, ...b });
+  }
+  hits.sort((a, b) => b.score - a.score);
+  const seen = new Set(hits.map(h => h.uri));
+  const order = [...hits, ...songs.filter(s => !seen.has(s.uri))];
+  if (PLAYLIST) await replacePlaylist(await createClient(), PLAYLIST, order.map(s => s.uri));
+  const lines = [`# Having a Moment (stand-in) — ${new Date().toISOString().slice(0, 10)}`, '',
+    'Your songs currently in Last.fm\'s top 1,000 (Global, UK, US, Austria), best placing first. Everything else follows in Bangers order. Replaced by the real breakout ranking once there is enough history.', '',
+    '| # | Song | Artist | Best chart placing |', '|---|---|---|---|'];
+  hits.forEach((h, i) => lines.push(`| ${i + 1} | ${h.song} | ${h.artist} | ${h.where} |`));
+  fs.writeFileSync(REPORT_FILE, lines.join('\n') + '\n');
+  console.log(`Stand-in: ${hits.length} of your songs are in the charts; ${order.length} songs in the playlist`);
+}
+
 async function main() {
   if (!process.env.LASTFM_API_KEY) throw new Error('LASTFM_API_KEY secret is not set');
   if (!fs.existsSync(RANKING_FILE)) throw new Error('bangers-ranking.csv not found — run weekly.js first');
@@ -150,6 +198,7 @@ async function main() {
   try { history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); } catch (e) { /* first run */ }
 
   const lf = new LastFm(process.env.LASTFM_API_KEY, path.join(DATA_DIR, 'lastfm-cache.json'));
+  if (MODE === 'standin') return standin(lf, songs);
   const stats = await snapshot(lf, songs, history);
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(history));
   if (MODE === 'snapshot') return;
