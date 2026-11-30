@@ -5,7 +5,8 @@
 // 2. Saves each song's total Last.fm play count (a "snapshot") to the private data repo
 // 3. Compares how fast plays grew recently (last ~7 days) with how fast they grew
 //    before that (up to 4 weeks), and ranks songs by that rise
-// 4. Fills the Having a Moment playlist with the biggest risers
+// 4. Rebuilds the Having a Moment playlist with every song, biggest breakouts first
+//    (songs without enough history yet go at the end, in Bangers order)
 //
 // The score is a cushioned percentage change, so a song going from 3 to 30 plays
 // doesn't beat a real revival:
@@ -21,8 +22,6 @@ const { LastFm } = require('./lib/lastfm');
 
 // ---- Tune here ----
 const CUSHION = 50;            // plays per week added to both sides, damps tiny numbers
-const PLAYLIST_SIZE = 50;
-const MAX_PER_ARTIST = 3;
 const RECENT_DAYS = 7.5;       // "now" window (snapshots up to this old)
 const BASELINE_DAYS = 28.5;    // "before" window
 const KEEP_DAYS = 70;          // snapshot history kept
@@ -60,11 +59,15 @@ function cleanTitle(s) {
   return s
     .replace(/\s+-\s+.*\b(remaster\w*|version|edit|mix|live|mono|stereo|from|feat\.?|with|single|radio|acoustic|demo)\b.*$/i, '')
     .replace(/\s*[([][^)\]]*\b(feat\.?|ft\.?|with|remaster\w*|version|edit|from)\b[^)\]]*[)\]]/gi, '')
+    .replace(/\s*\[[^\]]*\]/g, '')
     .trim();
 }
 
+// Last.fm decodes names twice, so a literal "+" must be sent as %2B (which becomes %252B on the wire)
+const plusSafe = s => s.replace(/\+/g, '%2B');
+
 async function getPlays(lf, artist, title) {
-  const d = await lf.call('track.getInfo', { artist, track: title });
+  const d = await lf.call('track.getInfo', { artist: plusSafe(artist), track: plusSafe(title) });
   if (d === undefined) return undefined;                          // request failed
   const t = d && d.track;
   if (!t || t.playcount === undefined) return null;               // not on Last.fm
@@ -160,26 +163,20 @@ async function main() {
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const counts = new Map(), picks = [];
-  for (const s of scored) {
-    if (picks.length >= PLAYLIST_SIZE || s.score <= 0) break;
-    const n = counts.get(s.artist) || 0;
-    if (n >= MAX_PER_ARTIST) continue;
-    counts.set(s.artist, n + 1);
-    picks.push(s);
-  }
+  const ranked = new Set(scored.map(s => s.uri));
+  const picks = [...scored, ...songs.filter(s => !ranked.has(s.uri))];
 
   if (PLAYLIST && picks.length) {
     const api = await createClient();
     await replacePlaylist(api, PLAYLIST, picks.map(s => s.uri));
   }
 
-  const d = picks[0] || scored[0];
+  const d = scored[0];
   lines.push(`Comparing plays per week over the last ${d.nowDays.toFixed(1)} days with the ${d.beforeDays.toFixed(1)} days before (Last.fm, all listeners). Cushion: ${CUSHION} plays/week.`, '',
     '| # | Song | Artist | Plays/week now | Before | Change |', '|---|---|---|---|---|---|');
-  picks.forEach((s, i) => lines.push(`| ${i + 1} | ${s.song} | ${s.artist} | ${Math.round(s.now).toLocaleString('en')} | ${Math.round(s.before).toLocaleString('en')} | ${fmtPct(s.change)} |`));
+  scored.forEach((s, i) => lines.push(`| ${i + 1} | ${s.song} | ${s.artist} | ${Math.round(s.now).toLocaleString('en')} | ${Math.round(s.before).toLocaleString('en')} | ${fmtPct(s.change)} |`));
   fs.writeFileSync(REPORT_FILE, lines.join('\n') + '\n');
-  console.log(`Having a Moment: ${picks.length} songs in the playlist (${scored.length} songs had enough history)`);
+  console.log(`Having a Moment: ${picks.length} songs in the playlist, ${scored.length} ranked by momentum`);
 }
 
 main().catch(e => { console.error(e); process.exit(1); });
