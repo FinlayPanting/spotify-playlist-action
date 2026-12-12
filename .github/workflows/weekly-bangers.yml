@@ -51,6 +51,7 @@ jobs:
     # Snapshot Last.fm play counts and rebuild "Having a Moment" from the biggest risers
     - name: Rebuild Having a Moment playlist
       continue-on-error: true
+      timeout-minutes: 20     # a hang here must not stop the ranking being saved below
       run: node moment.js
       env:
         SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
