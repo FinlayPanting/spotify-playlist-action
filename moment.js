@@ -80,7 +80,7 @@ async function snapshot(lf, songs, history) {
   const now = Date.now();
   let found = 0, missing = 0, failed = 0, i = 0;
   async function worker() {
-    while (i < songs.length) {
+    while (i < songs.length && !lf.blocked['track.getInfo']) {
       const s = songs[i++];
       const h = history[s.uri] || (history[s.uri] = { n: s.song, a: s.artist, s: [] });
       let r;
@@ -200,6 +200,7 @@ async function main() {
   const lf = new LastFm(process.env.LASTFM_API_KEY, path.join(DATA_DIR, 'lastfm-cache.json'));
   if (MODE === 'standin') return standin(lf, songs);
   const stats = await snapshot(lf, songs, history);
+  if (lf.blocked['track.getInfo']) throw new Error(`Can't read play counts, so nothing was saved: ${lf.blocked['track.getInfo']}`);
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(history));
   if (MODE === 'snapshot') return;
 
