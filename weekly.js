@@ -79,13 +79,14 @@ function rankSongs(all, statsByPeriod) {
     const existing = songs.get(k);
     if (!existing) {
       songs.set(k, { key: k, uri: t.uri, name: t.name, artists: t.artists, lists: [t.source],
-        listValue: LIST_VALUE[t.source] ?? 0, popularity: t.popularity, uris: [t.uri] });
+        listValue: LIST_VALUE[t.source] ?? 0, popularity: t.popularity, isrc: t.isrc, uris: [t.uri] });
     } else {
       if (!existing.lists.includes(t.source)) existing.lists.push(t.source);
       existing.uris.push(t.uri);
       if ((LIST_VALUE[t.source] ?? 0) > existing.listValue) {
         existing.listValue = LIST_VALUE[t.source];
         existing.uri = t.uri;                     // keep the version from the best list
+        existing.isrc = t.isrc;
       }
       if (t.popularity !== null && (existing.popularity === null || t.popularity > existing.popularity)) {
         existing.popularity = t.popularity;
@@ -157,9 +158,9 @@ function csvCell(v) {
 
 function writeRanking(list) {
   const rows = [['rank', 'score', 'song', 'artists', 'lists', 'spotify_popularity',
-    ...PLAY_PERIODS.map(p => `plays_${p.label}`), 'track_uri']];
+    ...PLAY_PERIODS.map(p => `plays_${p.label}`), 'track_uri', 'isrc']];
   list.forEach((s, i) => rows.push([i + 1, s.score.toFixed(1), s.name, s.artists.join('; '), s.lists.join(' + '),
-    s.popularity ?? '', ...PLAY_PERIODS.map(p => (s.plays && s.plays[p.label]) ?? ''), s.uri]));
+    s.popularity ?? '', ...PLAY_PERIODS.map(p => (s.plays && s.plays[p.label]) ?? ''), s.uri, s.isrc || '']));
   fs.writeFileSync(RANKING_FILE, rows.map(r => r.map(csvCell).join(',')).join('\n') + '\n');
 }
 

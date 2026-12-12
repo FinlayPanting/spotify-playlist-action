@@ -4,7 +4,7 @@
 // 1. Reads every song from the weekly Bangers ranking (A-List, B-List, Year Faves)
 // 2. Saves each song's Deezer rank (a "snapshot") to the private data repo. Deezer's rank
 //    is a 0-1,000,000 popularity score, updated daily from streams; its API is free, no key.
-//    Songs are matched by ISRC (from Spotify), falling back to an artist + title search.
+//    Songs are matched by ISRC (saved in the ranking by weekly.js), falling back to an artist + title search.
 // 3. Compares each song's latest rank with its average rank over the weeks before
 //    (1.5 to 28.5 days earlier), and ranks songs by that rise
 // 4. Rebuilds the Having a Moment playlist with every song, biggest risers first.
@@ -31,6 +31,7 @@ const MIN_GAP_DAYS = 1.5;      // "before" snapshots must be at least this much 
 const BASELINE_DAYS = 28.5;    // ...and at most this old
 const KEEP_DAYS = 70;          // snapshot history kept
 const RECHECK_DAYS = 30;       // retry songs not found on Deezer after this long
+const WORKERS = 4;             // parallel Deezer lookups (the client keeps them under its rate limit)
 
 const DAY = 86400000;
 const MODE = (process.env.MODE || 'build').toLowerCase();
@@ -68,11 +69,12 @@ function cleanTitle(s) {
     .trim();
 }
 
-// ISRC for a Spotify track, or null
+// ISRC for a Spotify track (only needed when the ranking file has none), or null
 async function spotifyIsrc(api, uri) {
   if (!api) return null;
   try {
-    const res = await api.getTrack(uri.split(':').pop());
+    const res = await Promise.race([api.getTrack(uri.split(':').pop()),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 15000))]);
     return (res.body.external_ids && res.body.external_ids.isrc) || null;
   } catch (e) {
     return null;
@@ -82,18 +84,16 @@ async function spotifyIsrc(api, uri) {
 async function snapshot(dz, songs, history) {
   const now = Date.now();
   let found = 0, missing = 0, failed = 0, matched = 0;
-  let api = null, apiTried = false;
-  for (const s of songs) {
+  let api = null, apiPromise = null, done = 0, next = 0;
+  const getApi = () => apiPromise || (apiPromise = createClient().catch(e => {
+    console.log(`Spotify unavailable, matching by search only: ${e.message}`); return null; }));
+  async function one(s) {
     const h = history[s.uri] || (history[s.uri] = { n: s.song, a: s.artist, s: [] });
-    if (h.none && now - h.none < RECHECK_DAYS * DAY) { missing++; continue; }
+    if (h.none && now - h.none < RECHECK_DAYS * DAY) { missing++; return; }
     let r;
     if (h.dz) r = await dz.track(h.dz);
     if (!h.dz || r === null) {                       // new song, or its Deezer entry vanished
-      if (!apiTried) {
-        apiTried = true;
-        try { api = await createClient(); } catch (e) { console.log(`Spotify unavailable, matching by search only: ${e.message}`); }
-      }
-      const isrc = await spotifyIsrc(api, s.uri);
+      const isrc = s.isrc || await spotifyIsrc(await getApi(), s.uri);
       r = isrc ? await dz.byIsrc(isrc) : null;
       let how = 'isrc';
       if (!r && r !== undefined) {
@@ -107,11 +107,18 @@ async function snapshot(dz, songs, history) {
         h.dz = r.id; h.m = how; delete h.none; matched++;
       }
     }
-    if (r === undefined) { failed++; continue; }
-    if (r === null) { missing++; h.none = now; delete h.dz; h.s = []; continue; }
+    if (r === undefined) { failed++; return; }
+    if (r === null) { missing++; h.none = now; delete h.dz; h.s = []; return; }
     h.s.push([now, r.rank]);
     found++;
   }
+  async function worker() {
+    while (next < songs.length) {
+      await one(songs[next++]);
+      if (++done % 500 === 0) console.log(`…${done}/${songs.length} songs (${dz.calls} Deezer requests)`);
+    }
+  }
+  await Promise.all(Array.from({ length: WORKERS }, worker));
   // forget old snapshots and songs no longer in the lists
   const keep = new Set(songs.map(s => s.uri));
   for (const [uri, h] of Object.entries(history)) {
@@ -148,7 +155,7 @@ async function main() {
 
   const songs = parseCsv(fs.readFileSync(RANKING_FILE, 'utf8'))
     .filter(r => r.track_uri && r.song)
-    .map(r => ({ uri: r.track_uri, song: r.song, artist: (r.artists || '').split(';')[0].trim() }));
+    .map(r => ({ uri: r.track_uri, song: r.song, artist: (r.artists || '').split(';')[0].trim(), isrc: r.isrc || '' }));
   let history = {};
   try { history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); } catch (e) { /* first run */ }
 
