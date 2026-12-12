@@ -2,39 +2,42 @@
 // Which of your favourite songs are suddenly being played more around the world?
 //
 // 1. Reads every song from the weekly Bangers ranking (A-List, B-List, Year Faves)
-// 2. Saves each song's total Last.fm play count (a "snapshot") to the private data repo
-// 3. Compares how fast plays grew recently (last ~7 days) with how fast they grew
-//    before that (up to 4 weeks), and ranks songs by that rise
-// 4. Rebuilds the Having a Moment playlist with every song, biggest breakouts first
-//    (songs without enough history yet go at the end, in Bangers order)
+// 2. Saves each song's Deezer rank (a "snapshot") to the private data repo. Deezer's rank
+//    is a 0-1,000,000 popularity score, updated daily from streams; its API is free, no key.
+//    Songs are matched by ISRC (from Spotify), falling back to an artist + title search.
+// 3. Compares each song's latest rank with its average rank over the weeks before
+//    (1.5 to 28.5 days earlier), and ranks songs by that rise
+// 4. Rebuilds the Having a Moment playlist with every song, biggest risers first.
+//    Songs without enough history yet go at the end, by current rank.
+//    Until any song has enough history, the whole playlist is ordered by current rank.
 //
-// The score is a cushioned percentage change, so a song going from 3 to 30 plays
+// The score is a cushioned percentage change, so a jump at the bottom of the scale
 // doesn't beat a real revival:
-//   score = ln( (plays per week now + CUSHION) / (plays per week before + CUSHION) )
+//   score = ln( (rank now + CUSHION) / (rank before + CUSHION) )
 //
-// MODE=standin fills the playlist from Last.fm's current top-track charts (a one-off
-// stand-in until there's enough snapshot history).
-// MODE=snapshot only saves the play counts (used midweek and to start the history).
-// MODE=build (default) saves a snapshot and rebuilds the playlist if there's enough history.
+// MODE=snapshot only saves the ranks (used midweek).
+// MODE=build (default) saves a snapshot and rebuilds the playlist.
+// MODE=standin saves a snapshot and orders the playlist by current rank only.
+// (Last.fm play counts were used until Dec 2026, when Last.fm put them behind its Pro plan.)
 
 const fs = require('fs');
 const path = require('path');
 const { createClient, replacePlaylist } = require('./lib/spotify');
-const { LastFm } = require('./lib/lastfm');
+const { Deezer } = require('./lib/deezer');
 
 // ---- Tune here ----
-const CUSHION = 50;            // plays per week added to both sides, damps tiny numbers
-const RECENT_DAYS = 7.5;       // "now" window (snapshots up to this old)
-const BASELINE_DAYS = 28.5;    // "before" window
+const CUSHION = 20000;         // rank points added to both sides, damps the noisy low end
+const MIN_GAP_DAYS = 1.5;      // "before" snapshots must be at least this much older than the latest
+const BASELINE_DAYS = 28.5;    // ...and at most this old
 const KEEP_DAYS = 70;          // snapshot history kept
-const WORKERS = 2;             // parallel Last.fm requests (each spaced 250ms) ≈ 4/second
+const RECHECK_DAYS = 30;       // retry songs not found on Deezer after this long
 
 const DAY = 86400000;
 const MODE = (process.env.MODE || 'build').toLowerCase();
 const PLAYLIST = process.env.MOMENT_PLAYLIST_ID;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'history');
 const RANKING_FILE = path.join(DATA_DIR, 'bangers-ranking.csv');
-const HISTORY_FILE = path.join(DATA_DIR, 'lastfm-plays.json');
+const HISTORY_FILE = path.join(DATA_DIR, 'deezer-ranks.json');
 const REPORT_FILE = path.join(DATA_DIR, 'moment-report.md');
 
 function parseCsv(text) {
@@ -65,130 +68,82 @@ function cleanTitle(s) {
     .trim();
 }
 
-// Last.fm decodes names twice, so a literal "+" must be sent as %2B (which becomes %252B on the wire)
-const plusSafe = s => s.replace(/\+/g, '%2B');
-
-async function getPlays(lf, artist, title) {
-  const d = await lf.call('track.getInfo', { artist: plusSafe(artist), track: plusSafe(title) });
-  if (d === undefined) return undefined;                          // request failed
-  const t = d && d.track;
-  if (!t || t.playcount === undefined) return null;               // not on Last.fm
-  return { plays: Number(t.playcount) || 0, listeners: Number(t.listeners) || 0 };
+// ISRC for a Spotify track, or null
+async function spotifyIsrc(api, uri) {
+  if (!api) return null;
+  try {
+    const res = await api.getTrack(uri.split(':').pop());
+    return (res.body.external_ids && res.body.external_ids.isrc) || null;
+  } catch (e) {
+    return null;
+  }
 }
 
-async function snapshot(lf, songs, history) {
+async function snapshot(dz, songs, history) {
   const now = Date.now();
-  let found = 0, missing = 0, failed = 0, i = 0;
-  async function worker() {
-    while (i < songs.length && !lf.blocked['track.getInfo']) {
-      const s = songs[i++];
-      const h = history[s.uri] || (history[s.uri] = { n: s.song, a: s.artist, s: [] });
-      let r;
-      if (h.q) r = await getPlays(lf, s.artist, h.q);             // the title that worked last time
-      if (r == null || (r.plays < 1000 && cleanTitle(s.song) !== h.q)) {
-        const before = h.q;
-        r = await getPlays(lf, s.artist, s.song);
-        h.q = s.song;
-        const clean = cleanTitle(s.song);
-        // a tiny or missing count usually means a mislabelled copy; try the plain title and keep the bigger one
-        if ((r === null || (r && r.plays < 1000)) && clean && clean !== s.song) {
-          const r2 = await getPlays(lf, s.artist, clean);
-          if (r2 && (!r || r2.plays > r.plays)) { r = r2; h.q = clean; }
-        }
-        if (before && before !== h.q) h.s = [];      // different Last.fm entry: start its history again
+  let found = 0, missing = 0, failed = 0, matched = 0;
+  let api = null, apiTried = false;
+  for (const s of songs) {
+    const h = history[s.uri] || (history[s.uri] = { n: s.song, a: s.artist, s: [] });
+    if (h.none && now - h.none < RECHECK_DAYS * DAY) { missing++; continue; }
+    let r;
+    if (h.dz) r = await dz.track(h.dz);
+    if (!h.dz || r === null) {                       // new song, or its Deezer entry vanished
+      if (!apiTried) {
+        apiTried = true;
+        try { api = await createClient(); } catch (e) { console.log(`Spotify unavailable, matching by search only: ${e.message}`); }
       }
-      if (r === undefined) { failed++; continue; }
-      if (r === null) { missing++; delete h.q; continue; }
-      h.s.push([now, r.plays, r.listeners]);
-      found++;
+      const isrc = await spotifyIsrc(api, s.uri);
+      r = isrc ? await dz.byIsrc(isrc) : null;
+      let how = 'isrc';
+      if (!r && r !== undefined) {
+        how = 'search';
+        r = await dz.search(s.artist, s.song);
+        const clean = cleanTitle(s.song);
+        if (r === null && clean && clean !== s.song) r = await dz.search(s.artist, clean);
+      }
+      if (r) {
+        if (h.dz && h.dz !== r.id) h.s = [];       // different Deezer entry: start its history again
+        h.dz = r.id; h.m = how; delete h.none; matched++;
+      }
     }
+    if (r === undefined) { failed++; continue; }
+    if (r === null) { missing++; h.none = now; delete h.dz; h.s = []; continue; }
+    h.s.push([now, r.rank]);
+    found++;
   }
-  await Promise.all(Array.from({ length: WORKERS }, worker));
   // forget old snapshots and songs no longer in the lists
   const keep = new Set(songs.map(s => s.uri));
   for (const [uri, h] of Object.entries(history)) {
     h.s = h.s.filter(x => now - x[0] <= KEEP_DAYS * DAY);
-    if (!keep.has(uri) || !h.s.length) delete history[uri];
+    if (!keep.has(uri) || (!h.s.length && !h.none)) delete history[uri];
   }
-  console.log(`Last.fm snapshot: ${found} songs found, ${missing} not on Last.fm, ${failed} failed (${lf.calls} requests)`);
+  console.log(`Deezer snapshot: ${found} songs ranked (${matched} newly matched), ${missing} not on Deezer, ${failed} failed (${dz.calls} requests)`);
+  if (songs.length && !found) throw new Error('No Deezer ranks could be read, so nothing was saved');
   return { found, missing, failed };
 }
 
-// Plays per week now vs before for one song, or null if there isn't enough history yet
+// Latest rank vs the average rank before it, or null if there isn't enough history yet
 function momentum(snaps) {
   const s = [...snaps].sort((a, b) => a[0] - b[0]);
-  if (s.length < 3) return null;
+  if (s.length < 2) return null;
   const L = s[s.length - 1];
-  // "now" starts at the oldest snapshot in the recent window that still has an earlier one before it
-  let r = -1;
-  for (let k = s.length - 2; k >= 1; k--) {
-    if (L[0] - s[k][0] > RECENT_DAYS * DAY) break;
-    if (s[k][0] - s[0][0] >= 1.5 * DAY) r = k;
-  }
-  if (r < 0) return null;
-  const R = s[r];
-  const B = s.find(x => R[0] - x[0] <= BASELINE_DAYS * DAY && R[0] - x[0] >= 1.5 * DAY);
-  if (!B) return null;
-  const perWeek = (a, b) => Math.max(0, b[1] - a[1]) / ((b[0] - a[0]) / DAY) * 7;
-  const now = perWeek(R, L), before = perWeek(B, R);
+  const base = s.filter(x => L[0] - x[0] >= MIN_GAP_DAYS * DAY && L[0] - x[0] <= BASELINE_DAYS * DAY);
+  if (!base.length) return null;
+  const before = base.reduce((t, x) => t + x[1], 0) / base.length;
+  const now = L[1];
   return {
     now, before,
     score: Math.log((now + CUSHION) / (before + CUSHION)),
     change: before > 0 ? now / before - 1 : null,
-    nowDays: (L[0] - R[0]) / DAY, beforeDays: (R[0] - B[0]) / DAY
+    days: (L[0] - base[0][0]) / DAY
   };
 }
 
-function fmtPct(c) { return c === null ? 'new' : `${c >= 0 ? '+' : ''}${Math.round(c * 100)}%`; }
-
-
-// ---- Stand-in: your songs that are in Last.fm's charts right now ----
-const CHARTS = [
-  { label: 'Global', weight: 1.0, method: 'chart.getTopTracks', params: {} },
-  { label: 'UK', weight: 0.9, method: 'geo.getTopTracks', params: { country: 'United Kingdom' } },
-  { label: 'US', weight: 0.9, method: 'geo.getTopTracks', params: { country: 'United States' } },
-  { label: 'Austria', weight: 0.8, method: 'geo.getTopTracks', params: { country: 'Austria' } }
-];
-const norm = s => String(s).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-const chartKey = (title, artist) => norm(cleanTitle(title)) + ' | ' + norm(artist);
-
-async function standin(lf, songs) {
-  const best = new Map();                       // key → { score, where }
-  for (const c of CHARTS) {
-    let rank = 0;
-    for (let page = 1; page <= 5; page++) {
-      const d = await lf.call(c.method, { ...c.params, limit: '200', page: String(page) });
-      const list = (d && ((d.tracks && d.tracks.track) || (d.toptracks && d.toptracks.track))) || [];
-      if (!list.length) break;
-      for (const t of list) {
-        rank++;
-        const k = chartKey(t.name, t.artist && (t.artist.name || t.artist['#text']));
-        const score = c.weight * (1 - (rank - 1) / 1000);
-        const cur = best.get(k);
-        if (!cur || score > cur.score) best.set(k, { score, where: `${c.label} #${rank}` });
-      }
-    }
-    console.log(`${c.label} chart: ${rank} tracks`);
-  }
-  const hits = [];
-  for (const s of songs) {
-    const b = best.get(chartKey(s.song, s.artist));
-    if (b) hits.push({ ...s, ...b });
-  }
-  hits.sort((a, b) => b.score - a.score);
-  const seen = new Set(hits.map(h => h.uri));
-  const order = [...hits, ...songs.filter(s => !seen.has(s.uri))];
-  if (PLAYLIST) await replacePlaylist(await createClient(), PLAYLIST, order.map(s => s.uri));
-  const lines = [`# Having a Moment (stand-in) — ${new Date().toISOString().slice(0, 10)}`, '',
-    'Your songs currently in Last.fm\'s top 1,000 (Global, UK, US, Austria), best placing first. Everything else follows in Bangers order. Replaced by the real breakout ranking once there is enough history.', '',
-    '| # | Song | Artist | Best chart placing |', '|---|---|---|---|'];
-  hits.forEach((h, i) => lines.push(`| ${i + 1} | ${h.song} | ${h.artist} | ${h.where} |`));
-  fs.writeFileSync(REPORT_FILE, lines.join('\n') + '\n');
-  console.log(`Stand-in: ${hits.length} of your songs are in the charts; ${order.length} songs in the playlist`);
-}
+function fmtPct(c) { return c === null ? 'new' : `${c >= 0 ? '+' : ''}${(c * 100).toFixed(1)}%`; }
+const fmt = n => Math.round(n).toLocaleString('en');
 
 async function main() {
-  if (!process.env.LASTFM_API_KEY) throw new Error('LASTFM_API_KEY secret is not set');
   if (!fs.existsSync(RANKING_FILE)) throw new Error('bangers-ranking.csv not found — run weekly.js first');
 
   const songs = parseCsv(fs.readFileSync(RANKING_FILE, 'utf8'))
@@ -197,42 +152,40 @@ async function main() {
   let history = {};
   try { history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')); } catch (e) { /* first run */ }
 
-  const lf = new LastFm(process.env.LASTFM_API_KEY, path.join(DATA_DIR, 'lastfm-cache.json'));
-  if (MODE === 'standin') return standin(lf, songs);
-  const stats = await snapshot(lf, songs, history);
-  if (lf.blocked['track.getInfo']) throw new Error(`Can't read play counts, so nothing was saved: ${lf.blocked['track.getInfo']}`);
+  const dz = new Deezer();
+  const stats = await snapshot(dz, songs, history);
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(history));
   if (MODE === 'snapshot') return;
 
+  const latest = s => { const h = history[s.uri]; return h && h.s.length ? h.s[h.s.length - 1][1] : -1; };
   const scored = [];
-  for (const s of songs) {
-    const h = history[s.uri];
-    const m = h && momentum(h.s);
-    if (m) scored.push({ ...s, ...m });
+  if (MODE !== 'standin') {
+    for (const s of songs) {
+      const h = history[s.uri];
+      const m = h && momentum(h.s);
+      if (m) scored.push({ ...s, ...m });
+    }
   }
-  const lines = [`# Having a Moment — ${new Date().toISOString().slice(0, 10)}`, ''];
-  if (!scored.length) {
-    lines.push(`Not enough history yet (${stats.found} songs snapshotted). The playlist is built once there are three snapshots at least a day and a half apart.`);
-    fs.writeFileSync(REPORT_FILE, lines.join('\n') + '\n');
-    console.log('Not enough snapshot history yet; playlist left as it is.');
-    return;
-  }
-
   scored.sort((a, b) => b.score - a.score);
   const ranked = new Set(scored.map(s => s.uri));
-  const picks = [...scored, ...songs.filter(s => !ranked.has(s.uri))];
+  const rest = songs.filter(s => !ranked.has(s.uri)).sort((a, b) => latest(b) - latest(a));
+  const picks = [...scored, ...rest];
 
-  if (PLAYLIST && picks.length) {
-    const api = await createClient();
-    await replacePlaylist(api, PLAYLIST, picks.map(s => s.uri));
+  if (PLAYLIST && picks.length) await replacePlaylist(await createClient(), PLAYLIST, picks.map(s => s.uri));
+
+  const lines = [`# Having a Moment — ${new Date().toISOString().slice(0, 10)}`, ''];
+  if (!scored.length) {
+    lines.push(`Not enough Deezer history yet to measure risers (${stats.found} songs snapshotted; it needs a snapshot at least ${MIN_GAP_DAYS} days old). For now the playlist is ordered by current Deezer rank, most popular first.`, '',
+      '| # | Song | Artist | Deezer rank |', '|---|---|---|---|');
+    rest.forEach((s, i) => lines.push(`| ${i + 1} | ${s.song} | ${s.artist} | ${latest(s) < 0 ? '–' : fmt(latest(s))} |`));
+    console.log(`Not enough history yet; ${picks.length} songs ordered by current Deezer rank`);
+  } else {
+    lines.push(`Each song's latest Deezer rank (0–1,000,000, from streams) against its average over the previous ${scored[0].days.toFixed(1)} days. Cushion: ${fmt(CUSHION)}.`, '',
+      '| # | Song | Artist | Rank now | Before | Change |', '|---|---|---|---|---|---|');
+    scored.forEach((s, i) => lines.push(`| ${i + 1} | ${s.song} | ${s.artist} | ${fmt(s.now)} | ${fmt(s.before)} | ${fmtPct(s.change)} |`));
+    console.log(`Having a Moment: ${picks.length} songs in the playlist, ${scored.length} ranked by rise`);
   }
-
-  const d = scored[0];
-  lines.push(`Comparing plays per week over the last ${d.nowDays.toFixed(1)} days with the ${d.beforeDays.toFixed(1)} days before (Last.fm, all listeners). Cushion: ${CUSHION} plays/week.`, '',
-    '| # | Song | Artist | Plays/week now | Before | Change |', '|---|---|---|---|---|---|');
-  scored.forEach((s, i) => lines.push(`| ${i + 1} | ${s.song} | ${s.artist} | ${Math.round(s.now).toLocaleString('en')} | ${Math.round(s.before).toLocaleString('en')} | ${fmtPct(s.change)} |`));
   fs.writeFileSync(REPORT_FILE, lines.join('\n') + '\n');
-  console.log(`Having a Moment: ${picks.length} songs in the playlist, ${scored.length} ranked by momentum`);
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

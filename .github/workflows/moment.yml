@@ -1,6 +1,6 @@
 name: Having a Moment
 
-# Saves Last.fm play counts for every Bangers song midweek, so the Sunday build
+# Saves Deezer ranks for every Bangers song midweek, so the Sunday build
 # (in weekly-bangers.yml) has finer history. Can also be run by hand:
 # GitHub app → Actions → Having a Moment → Run workflow
 on:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'snapshot = just save play counts; build = also rebuild the playlist'
+        description: 'snapshot = just save Deezer ranks; build = also rebuild the playlist; standin = order by current rank'
         type: choice
         options: [snapshot, build, standin]
         default: snapshot
@@ -40,24 +40,23 @@ jobs:
     - name: Install dependencies
       run: npm install spotify-web-api-node
 
-    - name: Snapshot Last.fm plays
+    - name: Snapshot Deezer ranks
       run: node moment.js
       env:
         MODE: ${{ inputs.mode || 'snapshot' }}
         SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
         SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
         SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
-        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
         MOMENT_PLAYLIST_ID: 118cgklfUOy28XlDhtLmgg
         DATA_DIR: data
 
-    - name: Save play counts to private repo
+    - name: Save ranks to private repo
       working-directory: data
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-        git add lastfm-plays.json
+        git add deezer-ranks.json
         [ -f moment-report.md ] && git add moment-report.md
         git diff --cached --quiet && exit 0
-        git commit -m "Last.fm snapshot $(TZ=Europe/Vienna date +%F)"
+        git commit -m "Deezer snapshot $(TZ=Europe/Vienna date +%F)"
         git pull --rebase -q && git push
